@@ -61,6 +61,12 @@ static std::atomic<int>                  g_retryBackoffUnitMs{1000};
 static Reporter g_reporter;
 static std::atomic<int> g_consecutiveFails{0};
 
+// Shared backoff gate across all worker threads (guarded by g_queueMutex).
+// When any worker hits a transient failure, all workers pause together rather
+// than hammering a rate-limited or offline provider concurrently.
+static int                                    g_sharedConsecutiveFailures = 0;
+static std::chrono::steady_clock::time_point  g_sharedBackoffUntil{};
+
 // Default reporter: shows a synchronous MessageBox.
 // Extracted into a named function so Init(provider) can reference it.
 static Reporter MakeDefaultReporter() {
@@ -276,19 +282,21 @@ static void WorkerLoop(int threadId, std::shared_ptr<std::atomic<bool>> exited) 
     } exitGuard{std::move(exited)};
 
     LOG("[CloudStorage] Background worker %d started", threadId);
-    int consecutiveFailures = 0;
     while (g_workerRunning) {
         WorkItem item;
         {
             std::unique_lock<std::mutex> lock(g_queueMutex);
-            auto eligibleNow = [](const WorkItem& q) {
+            auto eligibleNow = [](const WorkItem& q, std::chrono::steady_clock::time_point now) {
                 return !g_activePaths.count(q.cloudPath)
-                    && std::chrono::steady_clock::now() >= q.notBefore;
+                    && now >= g_sharedBackoffUntil
+                    && now >= q.notBefore;
             };
             auto havePending = [&]() {
-                if (!g_workerRunning) return true;
+                if (!g_workerRunning || g_shuttingDown.load(std::memory_order_seq_cst)) return true;
+                auto now = std::chrono::steady_clock::now();
+                if (now < g_sharedBackoffUntil) return false;
                 for (const auto& queued : g_workQueue) {
-                    if (eligibleNow(queued)) return true;
+                    if (eligibleNow(queued, now)) return true;
                 }
                 return false;
             };
@@ -298,19 +306,22 @@ static void WorkerLoop(int threadId, std::shared_ptr<std::atomic<bool>> exited) 
                 auto soonest = kNoDeferred;
                 for (const auto& queued : g_workQueue) {
                     if (g_activePaths.count(queued.cloudPath)) continue;
-                    if (queued.notBefore < soonest) soonest = queued.notBefore;
+                    auto readyAt = (queued.notBefore > g_sharedBackoffUntil)
+                        ? queued.notBefore : g_sharedBackoffUntil;
+                    if (readyAt < soonest) soonest = readyAt;
                 }
                 if (soonest == kNoDeferred) {
                     g_queueCV.wait(lock);
                 } else {
                     g_queueCV.wait_until(lock, soonest);
                 }
-                if (!g_workerRunning) break;
+                if (!g_workerRunning || g_shuttingDown.load(std::memory_order_seq_cst)) break;
             }
-            if (!g_workerRunning) break;
+            if (!g_workerRunning || g_shuttingDown.load(std::memory_order_seq_cst)) break;
 
+            auto now = std::chrono::steady_clock::now();
             auto workIt = std::find_if(g_workQueue.begin(), g_workQueue.end(),
-                [&](const WorkItem& queued) { return eligibleNow(queued); });
+                [&](const WorkItem& queued) { return eligibleNow(queued, now); });
             if (workIt == g_workQueue.end()) continue;
 
             item = std::move(*workIt);
@@ -335,28 +346,6 @@ static void WorkerLoop(int threadId, std::shared_ptr<std::atomic<bool>> exited) 
             continue;
         }
 
-        if (consecutiveFailures > 0) {
-            int delayMs = g_retryBackoffUnitMs.load() * (1 << (consecutiveFailures < 5 ? consecutiveFailures : 5));
-            if (delayMs > 30000) delayMs = 30000;
-            LOG("[CloudStorage] Worker %d backing off %d ms after %d consecutive failure(s)",
-                threadId, delayMs, consecutiveFailures);
-            auto deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(delayMs);
-            while (std::chrono::steady_clock::now() < deadline) {
-                if (g_shuttingDown.load(std::memory_order_seq_cst)) break;
-                std::this_thread::sleep_for(std::chrono::milliseconds(100));
-            }
-            if (g_shuttingDown.load(std::memory_order_seq_cst)) {
-                std::lock_guard<std::mutex> lk(g_queueMutex);
-                auto it = g_activePaths.find(item.cloudPath);
-                if (it != g_activePaths.end() && --it->second <= 0) g_activePaths.erase(it);
-                if (item.bestEffort) ClearActiveBestEffortLocked(item.cloudPath);
-                if (item.type == WorkItem::Delete) ClearActiveDeleteLocked(item.cloudPath);
-                --g_activeWorkers;
-                g_drainCV.notify_all();
-                break;
-            }
-        }
-
         CloudStorage::InflightSyncScope inflight;
         if (!inflight) {
             std::lock_guard<std::mutex> lk(g_queueMutex);
@@ -368,7 +357,6 @@ static void WorkerLoop(int threadId, std::shared_ptr<std::atomic<bool>> exited) 
             g_drainCV.notify_all();
             break;
         }
-
         std::string activePath = item.cloudPath;
         // Capture before potential move (UB after move).
         const bool itemBestEffort = item.bestEffort;
@@ -465,11 +453,6 @@ static void WorkerLoop(int threadId, std::shared_ptr<std::atomic<bool>> exited) 
             droppedAsStale = true;
         }
 
-        if (success)
-            consecutiveFailures = 0;
-        else
-            ++consecutiveFailures;
-
         {
             std::lock_guard<std::mutex> lock(g_queueMutex);
             auto it = g_activePaths.find(activePath);
@@ -479,6 +462,8 @@ static void WorkerLoop(int threadId, std::shared_ptr<std::atomic<bool>> exited) 
             if (itemBestEffort) ClearActiveBestEffortLocked(activePath);
             if (itemType == WorkItem::Delete) ClearActiveDeleteLocked(activePath);
             if (success) {
+                g_sharedConsecutiveFailures = 0;
+                g_sharedBackoffUntil = std::chrono::steady_clock::time_point{};
                 g_failedPaths.erase(activePath);
                 g_failedWorkItems.erase(activePath);
                 if (itemType == WorkItem::Upload && uploadedBytes) {
@@ -489,10 +474,27 @@ static void WorkerLoop(int threadId, std::shared_ptr<std::atomic<bool>> exited) 
                 } else if (itemType == WorkItem::Delete) {
                     g_recentUploadFingerprints.erase(activePath);
                 }
-            } else if (droppedAsStale) {
-            } else if (!requeued) {
-                g_failedPaths.insert(activePath);
-                g_failedWorkItems[activePath] = std::move(item);
+            } else {
+                ++g_sharedConsecutiveFailures;
+                int unitMs = g_retryBackoffUnitMs.load();
+                if (unitMs > 0) {
+                    int shift = (g_sharedConsecutiveFailures < 5)
+                        ? g_sharedConsecutiveFailures : 5;
+                    int delayMs = unitMs * (1 << shift);
+                    if (delayMs > 30000) delayMs = 30000;
+                    auto until = std::chrono::steady_clock::now()
+                        + std::chrono::milliseconds(delayMs);
+                    if (until > g_sharedBackoffUntil) {
+                        g_sharedBackoffUntil = until;
+                        LOG("[CloudStorage] Shared worker backoff %d ms after %d consecutive failure(s) (worker %d)",
+                            delayMs, g_sharedConsecutiveFailures, threadId);
+                    }
+                }
+                if (droppedAsStale) {
+                } else if (!requeued) {
+                    g_failedPaths.insert(activePath);
+                    g_failedWorkItems[activePath] = std::move(item);
+                }
             }
             --g_activeWorkers;
         }
@@ -706,6 +708,8 @@ void Init(ICloudProvider* provider, Reporter reporter) {
         g_failedPaths.clear();
         g_failedWorkItems.clear();
         g_recentUploadFingerprints.clear();
+        g_sharedConsecutiveFailures = 0;
+        g_sharedBackoffUntil = std::chrono::steady_clock::time_point{};
     }
 
     if (g_provider) {
@@ -813,6 +817,8 @@ void Shutdown() {
         g_recentUploadFingerprints.clear();
         g_failedPaths.clear();
         g_failedWorkItems.clear();
+        g_sharedConsecutiveFailures = 0;
+        g_sharedBackoffUntil = std::chrono::steady_clock::time_point{};
     }
     g_drainCV.notify_all();
 

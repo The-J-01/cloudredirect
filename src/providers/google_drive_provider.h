@@ -17,6 +17,13 @@ public:
     bool Upload(const std::string& path, const uint8_t* data, size_t len) override;
     bool UploadBatch(const std::vector<UploadItem>& items) override;
     bool Download(const std::string& path, std::vector<uint8_t>& outData) override;
+    DownloadStatus DownloadWithStatus(const std::string& path,
+                                      std::vector<uint8_t>& outData) override;
+    ConditionalDownloadStatus DownloadIfModified(
+        const std::string& path,
+        const std::string& knownVersion,
+        std::vector<uint8_t>& outData,
+        std::string& outVersion) override;
     bool Remove(const std::string& path) override;
     ExistsStatus CheckExists(const std::string& path) override;
     std::vector<FileInfo> List(const std::string& prefix) override;
@@ -27,6 +34,16 @@ public:
     std::vector<SearchHit> SearchByName(const std::string& filename,
                                         bool* outSupported = nullptr) override;
 
+    struct ApiErrorInfo {
+        std::string reason;
+        std::string domain;
+        std::string scope;   // "per-user", "project/general", "quota", "server", "permission", etc.
+        std::string message; // sanitized single-line summary (never raw body/tokens)
+        bool isRateLimit = false;
+        bool isTransient = false;
+    };
+    static ApiErrorInfo ParseApiError(int status, const std::string& body);
+
 protected:
     // CloudProviderBase hooks
     const char* LogTag() const override { return "[GDrive]"; }
@@ -35,8 +52,11 @@ protected:
     const char* TokenEndpointHost() const override { return "oauth2.googleapis.com"; }
     const char* TokenEndpointPath() const override { return "/token"; }
     const char* AuthFailureName() const override { return "Google Drive"; }
+    int MinApiSpacingMs() const override { return 100; }
     std::string BuildRefreshBody(const std::string& refreshToken) const override;
     bool IsRateLimited(int status, const std::string& body) const override;
+    bool IsTransientError(int status, const std::string& body) const override;
+    std::string DescribeError(int status, const std::string& body) const override;
 
 private:
     // Google Drive folder/file ID cache
@@ -73,7 +93,8 @@ private:
     std::string GetAccountFolder(uint32_t accountId);
     std::string GetAppFolder(uint32_t accountId, uint32_t appId);
     LookupStatus ResolveSubfolders(const std::string& parentId, const std::string& relDir,
-                                   std::string* outId, bool create);
+                                   std::string* outId, bool create,
+                                   bool* outCreatedAny = nullptr);
 
     // File operations
     struct DriveFileInfo {
@@ -101,8 +122,14 @@ private:
                        std::vector<RemoteFile>& out,
                        bool* outComplete = nullptr, int depth = 0);
     std::optional<std::vector<uint8_t>> DownloadFileById(const std::string& fileId);
+    DownloadStatus DownloadFileByIdStatus(const std::string& fileId,
+                                          std::vector<uint8_t>& outData);
     LookupStatus FindFileInFolderStatus(const std::string& name, const std::string& folderId,
-                                        std::string* outId = nullptr);
+                                        std::string* outId = nullptr,
+                                        std::string* outVersion = nullptr);
+    LookupStatus FetchFileMetaVersion(const std::string& fileId,
+                                      std::string& outVersion,
+                                      bool& outTrashed);
     DuplicateFileIdsResult FindDuplicateFileIdsInFolder(const std::string& name,
                                                         const std::string& folderId);
     std::string FindFileInFolder(const std::string& name, const std::string& folderId);
@@ -121,6 +148,6 @@ private:
     bool DeleteById(const std::string& fileId);
     LookupStatus ResolvePath(uint32_t accountId, uint32_t appId, const std::string& filename,
                              std::string& outParentId, std::string& outLeafName,
-                             bool create);
+                             bool create, bool* outCreatedParent = nullptr);
     bool DoDriveDelete(uint32_t accountId, uint32_t appId, const std::string& filename);
 };
