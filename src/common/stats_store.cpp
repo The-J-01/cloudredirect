@@ -1,4 +1,5 @@
 #include "stats_store.h"
+#include "coop_yield.h"
 #include "json.h"
 #include "vdf.h"
 #include "log.h"
@@ -2082,6 +2083,15 @@ void SeedApps(const std::vector<uint32_t>& appIds, const std::atomic<bool>* stop
 
 bool WaitForSeed(uint32_t timeoutMs) {
     if (g_seedDone.load(std::memory_order_acquire)) return true;
+    if (CoopYield::CanYieldCurrentThread()) {
+        auto deadline = std::chrono::steady_clock::now() +
+                        std::chrono::milliseconds(timeoutMs);
+        CoopYield::PumpUntil([deadline]() {
+            return g_seedDone.load(std::memory_order_acquire) ||
+                   std::chrono::steady_clock::now() >= deadline;
+        });
+        return g_seedDone.load(std::memory_order_acquire);
+    }
     std::unique_lock<std::mutex> lock(g_seedMutex);
     return g_seedCv.wait_for(lock, std::chrono::milliseconds(timeoutMs),
                              [] { return g_seedDone.load(std::memory_order_acquire); });

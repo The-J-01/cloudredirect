@@ -11,6 +11,7 @@ const char* CR_GetVersion() { return CR_VERSION_STRING; }
 #include "cloud_hooks.h"
 #include "cloud_intercept.h"
 #include "cloud_storage.h"
+#include "coop_yield_linux.h"
 #include "http_server.h"
 #include "legacy_metadata_cleanup.h"
 #include "log.h"
@@ -223,6 +224,7 @@ static bool RemoveInstalledHooks(bool drainPendingPlaytime)
     // Stop intercepting and unhook vtables first so no new calls can enter
     // cloud_redirect.so while we drain in-flight callers and shut down storage.
     CloudHooks::Disable();
+    CoopYieldLinux::Uninstall();
     bool removed = VtableHook::RemoveCloudEnabledHook(g_cloudEnabledInfo);
     removed = VtableHook::RemoveHooks(g_vtableInfo) && removed;
     const auto vtablesRemoved = std::chrono::steady_clock::now();
@@ -307,6 +309,10 @@ static void DoInit()
 
     if (g_stopInit.load(std::memory_order_acquire))
         return;
+
+    // Register Linux cooperative job-yield before installing transport hooks so
+    // even the earliest cloud RPCs never block Steam's BMainLoop.
+    CoopYieldLinux::Install(steamBase, steamSize);
 
     DebugLog("[CR] DoInit: saving originals\n");
     CloudHooks::SetOriginals(vtable[5], vtable[7], vtable[8]);
