@@ -266,6 +266,7 @@ void GoogleDriveProvider::Shutdown() {
     std::lock_guard<std::recursive_mutex> lock(m_folderMtx);
     m_folders.clear();
     m_missingFolders.clear();
+    m_newlyCreatedFolders.clear();
     m_accountPrefetchedAt.clear();
     m_ambiguousAppFolders.clear();
     m_coreMetaPrefetched = false;
@@ -529,6 +530,7 @@ void GoogleDriveProvider::InvalidateFolderById(const std::string& folderId) {
     std::lock_guard<std::recursive_mutex> lock(m_folderMtx);
     bool persistentChanged = false;
     m_diskCachedFolderIds.erase(folderId);
+    m_newlyCreatedFolders.erase(folderId);
     for (auto it = m_folders.begin(); it != m_folders.end(); ) {
         if (it->second == folderId) {
             LOG("[GDrive] Cache invalidate: %s -> %s", it->first.c_str(), it->second.c_str());
@@ -928,7 +930,9 @@ bool GoogleDriveProvider::IsCoreMetadataFile(const std::string& name) const {
            name == "cn.dat";
 }
 
-GoogleDriveProvider::LookupStatus GoogleDriveProvider::EnsureCoreMetadataPrefetched() {
+GoogleDriveProvider::LookupStatus GoogleDriveProvider::EnsureCoreMetadataPrefetched(
+    bool* outFetchedLive) {
+    if (outFetchedLive) *outFetchedLive = false;
     static constexpr auto kCoreMetaPrefetchTTL = std::chrono::seconds(60);
     std::lock_guard<std::mutex> prefetchLock(m_metaPrefetchMtx);
     {
@@ -993,6 +997,7 @@ GoogleDriveProvider::LookupStatus GoogleDriveProvider::EnsureCoreMetadataPrefetc
         m_coreMetaPrefetched = true;
         m_coreMetaPrefetchedAt = std::chrono::steady_clock::now();
     }
+    if (outFetchedLive) *outFetchedLive = true;
     LOG("[GDrive] Prefetched %zu core metadata file ID(s) (%zu duplicate(s))",
         cachedCount, dupCount);
     return LookupStatus::Exists;
@@ -1154,6 +1159,7 @@ std::string GoogleDriveProvider::GetAccountFolder(uint32_t accountId) {
         m_folders[key] = id;
         m_missingFolders.erase(key);
         m_ambiguousAppFolders.erase(key);
+        m_newlyCreatedFolders[id] = std::chrono::steady_clock::now();
         SavePersistentFolderCacheLocked();
     }
     return id;
@@ -1193,6 +1199,7 @@ std::string GoogleDriveProvider::GetAppFolder(uint32_t accountId, uint32_t appId
         m_folders[key] = id;
         m_missingFolders.erase(key);
         m_ambiguousAppFolders.erase(key);
+        m_newlyCreatedFolders[id] = std::chrono::steady_clock::now();
     }
     return id;
 }
@@ -1220,6 +1227,8 @@ GoogleDriveProvider::LookupStatus GoogleDriveProvider::ResolveSubfolders(
             std::string cacheKey = BuildChildCacheKey(current, seg);
 
             static constexpr auto kSubfolderMissingTTL = std::chrono::seconds(60);
+            static constexpr auto kNewlyCreatedTTL = std::chrono::seconds(60);
+            bool parentNewlyCreated = false;
             {
                 std::lock_guard<std::recursive_mutex> lock(m_folderMtx);
                 auto it = m_folders.find(cacheKey);
@@ -1228,7 +1237,18 @@ GoogleDriveProvider::LookupStatus GoogleDriveProvider::ResolveSubfolders(
                     start = (slash != std::string::npos) ? slash + 1 : relDir.size();
                     continue;
                 }
+                auto nc = m_newlyCreatedFolders.find(current);
+                if (nc != m_newlyCreatedFolders.end()) {
+                    if (std::chrono::steady_clock::now() - nc->second < kNewlyCreatedTTL) {
+                        parentNewlyCreated = true;
+                    } else {
+                        m_newlyCreatedFolders.erase(nc);
+                    }
+                }
                 if (!create) {
+                    if (parentNewlyCreated) {
+                        return LookupStatus::Missing;
+                    }
                     auto neg = m_missingFolders.find(cacheKey);
                     if (neg != m_missingFolders.end()) {
                         if (std::chrono::steady_clock::now() - neg->second < kSubfolderMissingTTL)
@@ -1239,7 +1259,12 @@ GoogleDriveProvider::LookupStatus GoogleDriveProvider::ResolveSubfolders(
             }
 
             std::string id;
-            auto lookupStatus = FindDriveFolderStatus(seg, current, &id);
+            // If we just created `current` in this session, no remote child folder
+            // can exist yet unless a sibling worker created it (checked under
+            // createLock below). Skip the 100-unit files.list search.
+            LookupStatus lookupStatus = parentNewlyCreated
+                ? LookupStatus::Missing
+                : FindDriveFolderStatus(seg, current, &id);
             if (lookupStatus == LookupStatus::Error) {
                 // Propagate API/network errors instead of pretending the folder is
                 // missing or creating a duplicate folder after HTTP 403/5xx.
@@ -1263,7 +1288,11 @@ GoogleDriveProvider::LookupStatus GoogleDriveProvider::ResolveSubfolders(
                     }
                 }
                 id = CreateDriveFolder(seg, current);
-                if (!id.empty() && outCreatedAny) *outCreatedAny = true;
+                if (!id.empty()) {
+                    if (outCreatedAny) *outCreatedAny = true;
+                    std::lock_guard<std::recursive_mutex> lock(m_folderMtx);
+                    m_newlyCreatedFolders[id] = std::chrono::steady_clock::now();
+                }
             }
             if (id.empty()) return LookupStatus::Error;
 
@@ -2214,18 +2243,26 @@ ICloudProvider::DownloadStatus GoogleDriveProvider::DownloadWithStatus(
     // On 404 (e.g., deleted/recreated by another device), invalidate and re-lookup.
     std::string cachedId = GetCachedFileId(leafName, parentId);
     if (cachedId.empty() && IsCoreMetadataFile(leafName)) {
-        auto pf = EnsureCoreMetadataPrefetched();
+        bool fetchedLive = false;
+        auto pf = EnsureCoreMetadataPrefetched(&fetchedLive);
         if (pf != LookupStatus::Exists) {
             LOG("[GDriveProvider] Download FAILED %s (metadata prefetch error)", path.c_str());
             return DownloadStatus::Error;
         }
         cachedId = GetCachedFileId(leafName, parentId);
-        // Legacy per-app stats.json and cn.dat files are frozen formats; if absent in a
-        // fresh full metadata prefetch (and not a duplicate key), skip a 100-unit files.list.
-        if (cachedId.empty() && (leafName == "stats.json" || leafName == "cn.dat")) {
+        // If absent in a full core-metadata prefetch (and not an ambiguous duplicate),
+        // skip the redundant 100-unit files.list when:
+        //  - we just ran a live prefetch in this call, OR
+        //  - the file is a frozen legacy format (stats.json / cn.dat), OR
+        //  - the file is cn.cloudredirect within 10s of the prefetch.
+        if (cachedId.empty()) {
             std::string key = BuildChildCacheKey(parentId, leafName);
             std::lock_guard<std::recursive_mutex> lock(m_folderMtx);
-            if (!m_ambiguousMetaFiles.count(key)) {
+            const bool isFrozenLegacy = (leafName == "stats.json" || leafName == "cn.dat");
+            const bool isRecentCn = (leafName == "cn.cloudredirect") &&
+                (std::chrono::steady_clock::now() - m_coreMetaPrefetchedAt < std::chrono::seconds(10));
+            if (!m_ambiguousMetaFiles.count(key) &&
+                (fetchedLive || isFrozenLegacy || isRecentCn)) {
                 LOG("[GDriveProvider] Download: '%s' not found on Drive", path.c_str());
                 return DownloadStatus::Missing;
             }

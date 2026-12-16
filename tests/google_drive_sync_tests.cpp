@@ -2129,6 +2129,74 @@ std::unique_ptr<ITokenStore> CreateTokenStore() {
     return std::make_unique<OverrideTokenStore>();
 }
 
+void TestNewlyCreatedFolderSkipsRedundantChildLists() {
+    std::cout << "[TEST] Newly created folders skip redundant 100-unit child files.list queries\n";
+    MockDriveServer srv;
+    auto prov = MakeTestProvider(srv);
+
+    // Seed account folder (exists on Drive), but app 2276980 has NO blobs folder yet.
+    srv.seedFile({"CloudRedirect", "12345", "2276980"}, "state.cloudredirect", "{\"cn\":1}");
+    std::vector<uint8_t> out;
+    EXPECT_TRUE(prov->DownloadWithStatus("12345/2276980/state.cloudredirect", out) ==
+                    ICloudProvider::DownloadStatus::Ok,
+                "initial state download must succeed");
+
+    int listsBefore = srv.metrics.listCalls;
+
+    // Upload 6 files into a brand-new deep nested directory tree (mirrors FACEMINER).
+    std::vector<ICloudProvider::UploadItem> batch;
+    const char* names[6] = {"CURRENT", "LOG", "MANIFEST-000001", "000005.ldb", "000007.ldb", "000006.log"};
+    for (int i = 0; i < 6; ++i) {
+        ICloudProvider::UploadItem item;
+        item.path = std::string("12345/2276980/blobs/FACEMINER/Local Storage/leveldb/") +
+                    names[i] + "/aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa" + std::to_string(i);
+        item.data = {'h', 'i', static_cast<uint8_t>('0' + i)};
+        batch.push_back(std::move(item));
+    }
+    EXPECT_TRUE(prov->UploadBatch(batch), "first-time nested batch upload must succeed");
+
+    int listsAfter = srv.metrics.listCalls;
+    int deltaLists = listsAfter - listsBefore;
+    // Previously this fired 10+ files.list queries (blobs + 3 subdirs + 6 file folders).
+    // With newly-created folder tracking, only the top-level 'blobs' lookup runs (1..4 max
+    // if parallel workers race on 'blobs' before the first worker creates it).
+    EXPECT_TRUE(deltaLists <= 4,
+                "newly created nested subfolders must skip redundant child files.list searches (got " +
+                std::to_string(deltaLists) + ")");
+
+    // Verify all 6 files actually exist and are downloadable without duplicate folders.
+    for (int i = 0; i < 6; ++i) {
+        std::string p = std::string("12345/2276980/blobs/FACEMINER/Local Storage/leveldb/") +
+                        names[i] + "/aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa" + std::to_string(i);
+        std::vector<uint8_t> dl;
+        EXPECT_TRUE(prov->DownloadWithStatus(p, dl) == ICloudProvider::DownloadStatus::Ok,
+                    "uploaded nested blob must be downloadable");
+        EXPECT_EQ((int)dl.size(), 3, "downloaded blob size must match");
+    }
+}
+
+void TestFreshPrefetchSkipsRedundantMissingCnList() {
+    std::cout << "[TEST] Fresh core-metadata prefetch skips redundant files.list for absent cn.cloudredirect\n";
+    MockDriveServer srv;
+    auto prov = MakeTestProvider(srv);
+
+    // Seed app with state.cloudredirect only (NO cn.cloudredirect).
+    srv.seedFile({"CloudRedirect", "12345", "5001"}, "state.cloudredirect", "{\"cn\":3}");
+    std::vector<uint8_t> out;
+    EXPECT_TRUE(prov->DownloadWithStatus("12345/5001/state.cloudredirect", out) ==
+                    ICloudProvider::DownloadStatus::Ok,
+                "state.cloudredirect must download");
+
+    int listsBefore = srv.metrics.listCalls;
+    auto cnSt = prov->DownloadWithStatus("12345/5001/cn.cloudredirect", out);
+    int listsAfter = srv.metrics.listCalls;
+
+    EXPECT_TRUE(cnSt == ICloudProvider::DownloadStatus::Missing,
+                "absent cn.cloudredirect must report Missing");
+    EXPECT_EQ(listsAfter - listsBefore, 0,
+              "absent cn.cloudredirect right after core-metadata prefetch must make 0 extra files.list calls");
+}
+
 int main() {
     TestErrorReasonParsing();
     TestApiErrorsNeverCreateFoldersOrMisreportMissing();
@@ -2150,6 +2218,8 @@ int main() {
     TestCustomOAuthConfigResolutionAndFailClosed();
     TestCustomOAuthTokenBindingAndRefresh();
     TestCustomOAuthCacheAndMigrationScopeIsolation();
+    TestNewlyCreatedFolderSkipsRedundantChildLists();
+    TestFreshPrefetchSkipsRedundantMissingCnList();
 
     if (g_failures == 0) {
         std::cout << "[PASS] All google_drive_sync_tests passed!\n";

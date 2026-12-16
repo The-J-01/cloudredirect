@@ -103,6 +103,7 @@ private:
     // Google Drive folder/file ID cache
     std::unordered_map<std::string, std::string> m_folders;
     std::unordered_map<std::string, std::chrono::steady_clock::time_point> m_missingFolders; // negative cache with TTL
+    std::unordered_map<std::string, std::chrono::steady_clock::time_point> m_newlyCreatedFolders; // freshly created folder IDs (skip redundant child list)
     std::unordered_map<uint32_t, std::chrono::steady_clock::time_point> m_accountPrefetchedAt;
     std::unordered_set<std::string> m_ambiguousAppFolders; // duplicate folder names deferred to FindDriveFolderStatus
     std::chrono::steady_clock::time_point m_coreMetaPrefetchedAt{};
@@ -141,7 +142,7 @@ private:
     LookupStatus LookupRootFolder(std::string* outId = nullptr);
     LookupStatus LookupAccountFolder(uint32_t accountId, std::string* outId = nullptr);
     LookupStatus PrefetchAccountAppFolders(uint32_t accountId, const std::string& accountFolderId);
-    LookupStatus EnsureCoreMetadataPrefetched();
+    LookupStatus EnsureCoreMetadataPrefetched(bool* outFetchedLive = nullptr);
     bool IsCoreMetadataFile(const std::string& name) const;
     LookupStatus LookupAppFolder(uint32_t accountId, uint32_t appId,
                                  std::string* outId = nullptr);
