@@ -118,6 +118,7 @@ else()
         src/platform/linux/vtable_hook.cpp
         src/platform/linux/cloud_hooks.cpp
         src/platform/linux/cloud_intercept.cpp
+        src/platform/linux/coop_yield_linux.cpp
         src/platform/linux/stats_hooks.cpp
         src/platform/linux/gamesplayed_hook.cpp
         src/platform/linux/live_playtime.cpp
@@ -462,6 +463,7 @@ if(EXISTS ${CMAKE_SOURCE_DIR}/tests/autocloud_native_tests.cpp)
 
     add_executable(stats_store_tests
         tests/stats_store_tests.cpp
+        src/common/coop_yield.cpp
         src/common/stats_store.cpp
         src/common/json.cpp
         src/common/metadata_sync.cpp
@@ -538,6 +540,13 @@ if(CMAKE_SYSTEM_NAME STREQUAL "Linux" AND CMAKE_SIZEOF_VOID_P EQUAL 8
     target_include_directories(linux_stats64_resolver_tests PRIVATE src/platform/linux)
     add_test(NAME linux_stats64_resolver_tests COMMAND linux_stats64_resolver_tests)
 
+    add_executable(linux_coop_yield_tests
+        tests/linux_coop_yield_tests.cpp
+        src/common/coop_yield.cpp)
+    target_include_directories(linux_coop_yield_tests PRIVATE src/common src/platform/linux)
+    target_link_libraries(linux_coop_yield_tests PRIVATE pthread)
+    add_test(NAME linux_coop_yield_tests COMMAND linux_coop_yield_tests)
+
     add_executable(linux_kv_tree_tests tests/linux_kv_tree_tests.cpp
         src/platform/linux/vtable_hook.cpp src/platform/linux/log.cpp)
     target_include_directories(linux_kv_tree_tests PRIVATE src/common src/platform/linux)
@@ -600,6 +609,7 @@ endif()
 # Hook lifecycle and AutoCloud library selection run in both client architectures.
 if(CMAKE_SYSTEM_NAME STREQUAL "Linux" AND (NOT LINUX_32BIT OR CMAKE_SIZEOF_VOID_P EQUAL 4))
     add_executable(linux_stats_seed_shutdown_tests tests/linux_stats_seed_shutdown_tests.cpp
+        src/common/coop_yield.cpp
         src/common/stats_store.cpp
         src/common/json.cpp
         src/common/vdf.cpp

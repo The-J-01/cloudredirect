@@ -118,6 +118,10 @@ void FlushPendingSyncStates() {}
 namespace CloudStorage {
 void Shutdown() {}
 } // namespace CloudStorage
+namespace CoopYieldLinux {
+bool Install(uintptr_t, size_t) { return true; }
+void Uninstall() {}
+} // namespace CoopYieldLinux
 namespace HttpServer {
 void Stop() {}
 } // namespace HttpServer
